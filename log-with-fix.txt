@@ -1,0 +1,42 @@
+# Lichii log excerpt, with the fix: no freeze with the same steps
+# Windows 11. Only the lines relevant to this bug, plus warnings and errors. Times, machine details, account, network, controller and path lines are left out. Repeated "(STUBBED)" shader warnings are left out too.
+Frontend <Info> qt_common\qt_common.cpp:248:Init: Lichii Version: Lichii Development Build | 770435b737 (local build)
+Config <Info> common\settings.cpp:185:LogSettings: M- System.use_docked_mode: Docked
+Config <Info> common\settings.cpp:185:LogSettings: M- Renderer.async_presentation: true
+Config <Info> common\settings.cpp:185:LogSettings: M- Renderer.nvdec_emulation: Gpu
+Config <Info> common\settings.cpp:185:LogSettings: M- Renderer.gpu_accuracy: Low
+Config <Info> common\settings.cpp:185:LogSettings: M- Renderer.anti_aliasing: Smaa
+Config <Info> common\settings.cpp:185:LogSettings: M- Renderer.scaling_filter: Fsr
+Config <Info> common\settings.cpp:185:LogSettings: MC Renderer.resolution_setup: Res2X
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.backend: Vulkan
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.use_vsync: Fifo
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.use_asynchronous_gpu_emulation: true
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.vram_usage_mode: Conservative
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.native_async_draws: Bounded
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.barrier_feedback_loops: true
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.render_thread: true
+Config <Info> common\settings.cpp:185:LogSettings: -- Renderer.use_asynchronous_shaders: true
+Config <Info> common\settings.cpp:185:LogSettings: -- System.fast_gpu_time: Boost
+Core <Info> core\core.cpp:738:Load: Loading FINAL FANTASY RESONANCE (0100606026F12000) ...
+Render.Vulkan <Warning> video_core\vulkan_common\vulkan_device.cpp:554:RemoveExtensionFeatureIfUnsuitable: Removing features for unsuitable extension VK_KHR_pipeline_binary
+Render.Vulkan <Warning> video_core\vulkan_common\vulkan_device.cpp:779:Device: Ampere and newer have broken float16 math
+Render.Vulkan <Info> video_core\vulkan_common\vulkan_device.cpp:788:Device: NVIDIA: VK_EXT_shader_stencil_export not supported, using hardware blits for depth/stencil operations
+Render.Vulkan <Info> video_core\renderer_vulkan\renderer_vulkan.cpp:501:Report: Device: NVIDIA GeForce RTX 3080
+Core <Info> core\game_settings.cpp:151:LoadOverrides: Applied game settings for title ID 0100606026F12000 on OS 0, GPU vendor 8 (Nvidia)
+Render.Vulkan <Info> video_core\renderer_vulkan\present\layer.cpp:220:ConfigureDraw: FSR 1 left out: a 2560x1440 picture (crop 1.000x1.000) shown at [window size omitted]
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_present_manager.cpp:709:CopyToSwapchainImpl: The surface changed size under a 160x160 swapchain, recreated it at [window size omitted]
+Render.Vulkan <Info> video_core\renderer_vulkan\present\layer.cpp:220:ConfigureDraw: FSR 1 left out: a 2560x1440 picture (crop 1.000x1.000) shown at [window size omitted]
+Render.Vulkan <Info> video_core\renderer_vulkan\present\layer.cpp:220:ConfigureDraw: FSR 1 left out: a 2560x1440 picture (crop 1.000x1.000) shown at [window size omitted]
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_query_cache.cpp:293:CloseCounter: Samples query ran 1025 slots with no reset or report, dropped its count (drop 1)
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_query_cache.cpp:293:CloseCounter: Samples query ran 1033 slots with no reset or report, dropped its count (drop 2)
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_query_cache.cpp:293:CloseCounter: Samples query ran 1033 slots with no reset or report, dropped its count (drop 4)
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_query_cache.cpp:293:CloseCounter: Samples query ran 1033 slots with no reset or report, dropped its count (drop 8)
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x00000036481000 (start address = 0x00000036479000, size = 69632, 36864 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x0000003648a000 (start address = 0x0000003648a000, size = 4096, 4096 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x0000003648b000 (start address = 0x0000003648b000, size = 12288, 12288 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+HW.GPU <Warning> video_core\renderer_vulkan\vk_rasterizer.cpp:1395:operator (): Draw skipped (no pipeline): vs=0x0 ps=0x0 rt0=0x6f99e0000 1392x780
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x00000036481000 (start address = 0x00000036481000, size = 36864, 36864 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x0000003648a000 (start address = 0x0000003648a000, size = 4096, 4096 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+HW.Memory <Error> .\core/device_memory_manager.inc:178:ReportUnmappedRead: Unmapped Device ReadBlock @ 0x0000003648b000 (start address = 0x0000003648b000, size = 12288, 12288 bytes unmapped, no recorded mapping, 1 live processes) from buffer_cache/buffer_cache.h:5847
+Render.Vulkan <Warning> video_core\renderer_vulkan\vk_query_cache.cpp:293:CloseCounter: Samples query ran 1030 slots with no reset or report, dropped its count (drop 16)
+Frontend <Info> lichii\main_window.cpp:4177:OnEmulationStopped: Emulation cleanup completed

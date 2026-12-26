@@ -455,6 +455,10 @@ public:
         return frame_tick;
     }
 
+    [[nodiscard]] u64 ModificationTick() const noexcept {
+        return modification_tick;
+    }
+
     [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
         return g_sampling_change_serial.load(std::memory_order_relaxed);
     }
@@ -600,7 +604,10 @@ public:
 
     /// Records that GPU buffer bytes landed in guest memory over [cpu_addr, +size), so stale
     /// overlapping GpuModified images do not overwrite them or force spurious readback flushes.
-    void NoteBufferOverwrite(DAddr cpu_addr, size_t size);
+    /// When `max_image_tick` is set, images (and waiting overlap write-backs) modified after that
+    /// tick are newer than the buffer download and are left untouched.
+    void NoteBufferOverwrite(DAddr cpu_addr, size_t size,
+                             std::optional<u64> max_image_tick = std::nullopt);
 
     /// After a DMA fill or copy of [gpu_addr, +size), which the buffer cache's buffer has or will
     /// take from guest memory: a dispatch needs nothing from the images it covers.
@@ -1186,7 +1193,8 @@ private:
     void CancelAsyncOverlapDownloads(DAddr cpu_addr, u64 size);
     /// The guest wrote [cpu_addr, cpu_addr + size): waiting write-backs keep those bytes (they
     /// are newer) and still land the rest; one written all over is cancelled.
-    void KeepGuestWrite(DAddr cpu_addr, u64 size);
+    void KeepGuestWrite(DAddr cpu_addr, u64 size,
+                        std::optional<u64> max_download_tick = std::nullopt);
     void CancelAsyncOverlapDownloadsGpu(size_t as_id, GPUVAddr gpu_addr, u64 size);
     u64 async_overlap_cancels{};
     u64 join_writebacks{};

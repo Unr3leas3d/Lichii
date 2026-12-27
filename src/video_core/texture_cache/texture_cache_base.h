@@ -456,7 +456,7 @@ public:
     }
 
     [[nodiscard]] u64 ModificationTick() const noexcept {
-        return modification_tick;
+        return modification_tick.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
@@ -1410,8 +1410,14 @@ private:
                                     size_t size) { ArmReadTraps(cpu_addr, size); });
     }
 
+    u64 AdvanceModificationTick() noexcept {
+        const u64 next = modification_tick.load(std::memory_order_relaxed) + 1;
+        modification_tick.store(next, std::memory_order_release);
+        return next;
+    }
+
     ReadTrapTracker read_trapped_ranges;
-    u64 modification_tick = 0;
+    std::atomic<u64> modification_tick{0};
     u64 frame_tick = 0;
 
     struct KeptViewRange {

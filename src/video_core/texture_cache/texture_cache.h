@@ -934,7 +934,7 @@ bool TextureCache<P>::OverlapHasNewerData(ImageId image_id, const ImageBase& ima
         if (keep_ticks != nullptr) {
             for (const auto& [range_begin, range_end] : image.gpu_buffer_overwritten_ranges) {
                 WritebackRanges::NoteTick(*keep_ticks, range_begin, range_end,
-                                          modification_tick + 1);
+                                          ModificationTick() + 1);
             }
         }
     }
@@ -1205,7 +1205,7 @@ void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size,
         max_download_tick
             ? (*max_download_tick < (std::numeric_limits<u64>::max)() ? *max_download_tick + 1
                                                                       : *max_download_tick)
-            : modification_tick + 1;
+            : ModificationTick() + 1;
     for (auto& download : async_overlap_downloads) {
         const DAddr download_end = download.cpu_addr + download.size;
         if (download.cancelled || (max_download_tick && download.tick > *max_download_tick) ||
@@ -3189,7 +3189,7 @@ void TextureCache<P>::PrepareRenderTargets(bool is_clear, u32 clear_layers, u32 
                     image.overlapping_images.empty() && image.first_written_frame != 0 &&
                     image.storage_written_levels == 0 &&
                     image.gpu_buffer_overwritten_ranges.empty()) [[likely]] {
-                    image.modification_tick = ++modification_tick;
+                    image.modification_tick = AdvanceModificationTick();
                     if (image.last_lru_tick != frame_tick) [[unlikely]] {
                         image.last_lru_tick = frame_tick;
                         lru_cache.Touch(image.lru_index, frame_tick);
@@ -3631,7 +3631,7 @@ void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
         }
         ForEachImageInRegion(begin, end - begin, [&](ImageId, Image& image) {
             if (begin <= image.cpu_addr && image.cpu_addr_end <= end) {
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
             }
         });
     }
@@ -3723,7 +3723,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                     });
                 });
             if (subsumed_by_alias) {
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
                 continue;
             }
             const bool has_newer_clean_alias =
@@ -3778,7 +3778,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (runtime.CopyImageToBufferForCompute(image, dst_buffer, img_offset,
                                                     image.guest_size_bytes)) {
                 prepared.push_back(image_id);
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
             }
         }
         return !prepared.empty();
@@ -3838,7 +3838,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 });
             if (subsumed_by_alias) {
                 // Its alias's contents, which the buffer has, are what it will take.
-                image.buffer_tick = modification_tick;
+                image.buffer_tick = ModificationTick();
                 continue;
             }
             ScaleDown(image);
@@ -3856,7 +3856,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 TrackImage(image, image_id);
             }
             MarkModification(image);
-            image.buffer_tick = modification_tick;
+            image.buffer_tick = ModificationTick();
         }
     }
 }
@@ -5363,7 +5363,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     const u64 previous_load_tick = image.load_tick;
     const u32 previous_storage_written_levels = image.storage_written_levels;
     image.flags &= ~ImageFlagBits::CpuModified;
-    image.load_tick = modification_tick;
+    image.load_tick = ModificationTick();
     image.storage_written_levels = 0;
     image.first_written_frame = 0;
 
@@ -5807,7 +5807,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
         }
         image.dirty_ranges.clear();
         image.flags &= ~ImageFlagBits::CpuModified;
-        image.load_tick = modification_tick;
+        image.load_tick = ModificationTick();
         image.storage_written_levels = 0;
         image.first_written_frame = 0;
     }
@@ -7012,7 +7012,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
     }
     const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
-    slot_images[new_image_id].load_tick = modification_tick;
+    slot_images[new_image_id].load_tick = ModificationTick();
     if constexpr (requires(const Image& image) { image.OutOfMemory(); }) {
         if (slot_images[new_image_id].OutOfMemory()) {
             // Left out of the cache: lookups see no image (a null view) and make it again once
@@ -8675,7 +8675,7 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
         ArmImageReadTraps(image);
     }
     image.storage_written_levels = 0;
-    SetModificationTick(slot_images, image, ++modification_tick);
+    SetModificationTick(slot_images, image, AdvanceModificationTick());
     const u64 current_program_id = Settings::GetCurrentProgramID();
     if ((!gains_coverage && image.overlapping_images.empty()) ||
         !UsesHintedMaxwellGob(current_program_id)) {

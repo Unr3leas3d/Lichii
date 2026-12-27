@@ -6021,3 +6021,69 @@ TEST_CASE("Stale fence buffer overwrite ignores newer images and RT fast path cl
     cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
     CHECK(f.bytes[0] == 0x77);
 }
+
+TEST_CASE("Producer order beats fence-commit order for buffer and image writes before one fence",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+
+    SECTION("Buffer write then image write before the same fence keeps the newer image") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // Buffer write is recorded first at texture tick 0, then the image is written at tick 1
+        // before the same fence commits.
+        const u64 buffer_producer_tick = cache.ModificationTick();
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x22));
+        REQUIRE(cache.ModificationTick() > buffer_producer_tick);
+
+        // The fence pops and lands the older buffer bytes, notifying with the producer tick.
+        std::memset(f.bytes, 0x5A, image_size);
+        cache.NoteBufferOverwrite(image_cpu, image_size, buffer_producer_tick);
+
+        CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x22; }));
+    }
+
+    SECTION("Control: image write then buffer write before the same fence keeps the newer buffer") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // Image write happens first at tick 1, then the buffer write records producer tick 1
+        // before the same fence commits.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x22));
+        const u64 buffer_producer_tick = cache.ModificationTick();
+
+        std::memset(f.bytes, 0x5A, image_size);
+        cache.NoteBufferOverwrite(image_cpu, image_size, buffer_producer_tick);
+
+        CHECK(VideoCommon::False(Access::Image(cache, id).flags &
+                                 VideoCommon::ImageFlagBits::GpuModified));
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x5A; }));
+    }
+}

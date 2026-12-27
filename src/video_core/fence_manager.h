@@ -586,17 +586,12 @@ private:
             }
             boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
             if (buffer_pops != 0) {
-                LandedBufferRanges fence_landed;
                 std::scoped_lock lock{buffer_cache.mutex};
                 for (const Released& released : batch) {
                     if ((released.flushes.committed & BufferFlushes) == 0) {
                         continue;
                     }
-                    fence_landed.clear();
-                    PopBufferFlush(fence_landed);
-                    for (const auto& [addr, size] : fence_landed) {
-                        landed_buffers.push_back({addr, size, released.flushes.texture_tick});
-                    }
+                    PopBufferFlush(landed_buffers, released.flushes.texture_tick);
                 }
             }
             NotifyTextureCacheBufferOverwrites(landed_buffers);
@@ -648,7 +643,6 @@ private:
     static constexpr u8 BufferFlushes = 2;
     static constexpr size_t MaxSpareOperationLists = 32;
 
-    using LandedBufferRanges = boost::container::small_vector<std::pair<DAddr, size_t>, 8>;
     struct LandedBufferEntry {
         DAddr addr{};
         size_t size{};
@@ -659,9 +653,30 @@ private:
         std::optional<u64> texture_tick; ///< TextureCache modification tick at commit time
     };
 
-    void PopBufferFlush(LandedBufferRanges& landed_buffers) {
-        if constexpr (requires { buffer_cache.PopAsyncFlushes(&landed_buffers); }) {
-            buffer_cache.PopAsyncFlushes(&landed_buffers);
+    void PopBufferFlush(boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers,
+                        std::optional<u64> fallback_texture_tick) {
+        if constexpr (requires {
+                          typename TBufferCache::LandedBufferRanges;
+                          buffer_cache.PopAsyncFlushes(
+                              static_cast<typename TBufferCache::LandedBufferRanges*>(nullptr));
+                      }) {
+            typename TBufferCache::LandedBufferRanges fence_landed;
+            buffer_cache.PopAsyncFlushes(&fence_landed);
+            for (const auto& entry : fence_landed) {
+                landed_buffers.push_back({entry.addr, entry.size,
+                                          entry.texture_tick ? entry.texture_tick
+                                                             : fallback_texture_tick});
+            }
+        } else if constexpr (requires {
+                                 buffer_cache.PopAsyncFlushes(
+                                     static_cast<boost::container::small_vector<
+                                         std::pair<DAddr, size_t>, 8>*>(nullptr));
+                             }) {
+            boost::container::small_vector<std::pair<DAddr, size_t>, 8> fence_landed;
+            buffer_cache.PopAsyncFlushes(&fence_landed);
+            for (const auto& [addr, size] : fence_landed) {
+                landed_buffers.push_back({addr, size, fallback_texture_tick});
+            }
         } else {
             buffer_cache.PopAsyncFlushes();
         }
@@ -697,14 +712,10 @@ private:
             texture_cache.PopAsyncFlushes();
         }
         if (pending.committed & BufferFlushes) {
-            LandedBufferRanges fence_landed;
+            boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
             {
                 std::scoped_lock lock{buffer_cache.mutex};
-                PopBufferFlush(fence_landed);
-            }
-            boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
-            for (const auto& [addr, size] : fence_landed) {
-                landed_buffers.push_back({addr, size, pending.texture_tick});
+                PopBufferFlush(landed_buffers, pending.texture_tick);
             }
             NotifyTextureCacheBufferOverwrites(landed_buffers);
         }

@@ -31,6 +31,7 @@
 #include "common/div_ceil.h"
 #include "common/literals.h"
 #include "common/lru_cache.h"
+#include "common/range_map.h"
 #include "common/range_sets.h"
 #include "common/scope_exit.h"
 #include "common/slot_vector.h"
@@ -391,11 +392,31 @@ public:
     /// CPU writes collected but not yet applied (SetPendingCpuWrites).
     [[nodiscard]] Common::RangeSet<DAddr> PendingCpuWriteRanges();
 
+    struct LandedBufferRange {
+        DAddr addr{};
+        size_t size{};
+        std::optional<u64> texture_tick;
+
+        bool operator==(const LandedBufferRange&) const = default;
+    };
+    using LandedBufferRanges = boost::container::small_vector<LandedBufferRange, 8>;
+
+    struct ProducerTextureTick {
+        DAddr begin{};
+        DAddr end{};
+        u64 tick{};
+    };
+    using ProducerTextureTicks = boost::container::small_vector<ProducerTextureTick, 2>;
+
     /// Writes downloaded bytes to guest memory, except over `cpu_written`. Callers take
     /// `cpu_written` inside a VideoCore::DownloadLanding over the bytes and write in it: the CPU
-    /// writes collected after it store their bytes once the landing has ended.
+    /// writes collected after it store their bytes once the landing has ended. When `landed_ranges`
+    /// is provided, only the subranges actually written to guest memory are reported, tagged with
+    /// their snapshotted producer-time `producer_ticks`.
     void WriteDownloadedMemory(const Common::RangeSet<DAddr>& cpu_written, DAddr device_addr,
-                               const u8* data, u64 size);
+                               const u8* data, u64 size,
+                               LandedBufferRanges* landed_ranges = nullptr,
+                               std::span<const ProducerTextureTick> producer_ticks = {});
 
     bool OnCPUWrite(DAddr device_addr, u64 size);
 
@@ -722,6 +743,14 @@ public:
         pending_cpu_writes = std::move(source);
     }
 
+    /// Lock-free source for the texture cache's current modification tick, captured at each GPU
+    /// buffer write so landing buffer downloads order against overlapping textures by producer
+    /// order rather than fence-commit order.
+    using TextureTickSource = std::function<u64()>;
+    void SetTextureTickSource(TextureTickSource source) {
+        texture_tick_source = std::move(source);
+    }
+
     /// Takes CPU writes about to be applied one by one out of the GPU-written ranges first, so
     /// applying one doesn't download the GPU's copy over another (WriteMemory keeps the GPU data
     /// on the pages it writes).
@@ -743,8 +772,6 @@ public:
     /// Commit asynchronous downloads
     void CommitAsyncFlushes();
     void CommitAsyncFlushesHigh();
-
-    using LandedBufferRanges = boost::container::small_vector<std::pair<DAddr, size_t>, 8>;
 
     /// Pop asynchronous downloads
     void PopAsyncFlushes(LandedBufferRanges* landed_ranges = nullptr);
@@ -1794,11 +1821,69 @@ private:
     // Async Buffers
     std::deque<std::optional<Async_Buffer>> async_buffers;
     std::deque<boost::container::small_vector<BufferCopy, 4>> pending_downloads;
+    void NoteGpuWriteTextureTick(DAddr device_addr, u64 size) {
+        if (!texture_tick_source || size == 0) {
+            return;
+        }
+        const DAddr end = size <= (~DAddr{0} - device_addr) ? device_addr + size : ~DAddr{0};
+        gpu_write_texture_ticks.Map(device_addr, end, texture_tick_source());
+    }
+
+    void ClearGpuWriteTextureTicks(DAddr device_addr, u64 size) {
+        if (!texture_tick_source || size == 0) {
+            return;
+        }
+        const DAddr end = size <= (~DAddr{0} - device_addr) ? device_addr + size : ~DAddr{0};
+        gpu_write_texture_ticks.Unmap(device_addr, end);
+    }
+
+    void SnapshotProducerTextureTicks(ProducerTextureTicks& out, DAddr device_addr,
+                                      u64 size) const {
+        if (!texture_tick_source || size == 0) {
+            return;
+        }
+        gpu_write_texture_ticks.ForEachInRange(
+            device_addr, size, [&](DAddr start, DAddr end, u64 tick) {
+                out.push_back(ProducerTextureTick{start, end, tick});
+            });
+    }
+
+    static void NormalizeProducerTextureTicks(ProducerTextureTicks& ticks) {
+        if (ticks.size() <= 1) {
+            return;
+        }
+        std::ranges::sort(ticks, [](const ProducerTextureTick& a, const ProducerTextureTick& b) {
+            return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+        });
+        ProducerTextureTicks merged;
+        merged.reserve(ticks.size());
+        for (const ProducerTextureTick& entry : ticks) {
+            if (entry.begin >= entry.end) {
+                continue;
+            }
+            if (!merged.empty() && entry.begin <= merged.back().end) {
+                if (entry.tick == merged.back().tick) {
+                    merged.back().end = (std::max)(merged.back().end, entry.end);
+                } else if (entry.end > merged.back().end) {
+                    merged.push_back(
+                        ProducerTextureTick{merged.back().end, entry.end, entry.tick});
+                }
+            } else {
+                merged.push_back(entry);
+            }
+        }
+        ticks = std::move(merged);
+    }
+
     /// For each entry of pending_downloads: the ranges it still writes to guest memory when its
     /// fence pops. A write to a range after a download was taken removes it from that download
     /// (and every other pending one): its bytes are older than the write.
     std::deque<Common::RangeSet<DAddr>> pending_download_ranges;
+    /// Snapshotted producer-time texture ticks for each entry of pending_downloads.
+    std::deque<ProducerTextureTicks> pending_download_ticks;
     PendingCpuWrites pending_cpu_writes;
+    TextureTickSource texture_tick_source;
+    Common::RangeMap<DAddr, u64> gpu_write_texture_ticks{(std::numeric_limits<u64>::max)()};
     std::optional<Async_Buffer> current_buffer;
 
     /// EDEN_NX2_READ_CHECK (1 in n read downloads): what a synchronous flush of
@@ -1875,6 +1960,7 @@ private:
         Common::RangeSet<DAddr> clean_ranges;
         std::optional<Common::RangeSet<DAddr>> speculative_clean_ranges;
         std::unique_ptr<ReadCheck> check; ///< EDEN_NX2_READ_CHECK
+        ProducerTextureTicks texture_ticks;
         DAddr min_addr{~DAddr{0}};
         DAddr max_end{0};
         size_t first_extra_copy{};

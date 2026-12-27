@@ -6512,6 +6512,7 @@ TEST_CASE("A read of an image that is GPU and CPU modified rearms its trap on th
     Fixture f;
     auto& cache = *f.cache;
     const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::Tracked;
     const std::vector<u8> pixels(Access::Image(cache, id).unswizzled_size_bytes, 0x11);
     Access::WriteGpu(cache, id, pixels);
     REQUIRE_FALSE(Access::WouldArm(cache, 0x10000));

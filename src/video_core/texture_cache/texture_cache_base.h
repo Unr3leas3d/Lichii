@@ -301,8 +301,14 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// What a CPU write of [cpu_addr, +size) does to an image over it.
     void MarkImageWritten(ImageId image_id, Image& image, DAddr cpu_addr, size_t size);
 
-    /// Records that a GPU buffer write or DMA copy overwrote [cpu_addr, +size) over `image`.
-    void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size);
+    /// Records that a GPU buffer write or DMA copy overwrote [cpu_addr, +size) over `image` at
+    /// texture tick `overwrite_tick`.
+    void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size,
+                                  u64 overwrite_tick);
+
+    /// Retires buffer overwrites strictly older than `src.modification_tick` across `src`'s guest
+    /// range and propagates `src`'s remaining buffer overwrites to `dst`.
+    void SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase& src);
 
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);

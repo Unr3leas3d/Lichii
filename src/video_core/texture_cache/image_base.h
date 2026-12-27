@@ -123,9 +123,18 @@ struct ImageBase {
         return gpu_addr < overlap_end && overlap_gpu_addr < gpu_addr_end;
     }
 
-    /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies while
-    /// GpuModified stayed set. Returns true when the entire image range is covered.
-    bool NoteGpuBufferOverwrite(DAddr begin, DAddr end) {
+    struct GpuBufferOverwriteRange {
+        DAddr begin{};
+        DAddr end{};
+        u64 tick{};
+
+        bool operator==(const GpuBufferOverwriteRange&) const = default;
+    };
+
+    /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies at
+    /// texture tick `tick` while GpuModified stayed set. Returns true when the entire image range
+    /// is covered.
+    bool NoteGpuBufferOverwrite(DAddr begin, DAddr end, u64 tick) {
         if (begin >= end || cpu_addr >= cpu_addr_end ||
             True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
             return false;
@@ -137,29 +146,91 @@ struct ImageBase {
         if (begin >= end) {
             return false;
         }
-        gpu_buffer_overwritten_ranges.emplace_back(begin, end);
-        std::ranges::sort(gpu_buffer_overwritten_ranges);
-        boost::container::small_vector<std::pair<DAddr, DAddr>, 2> merged;
-        for (const auto& range : gpu_buffer_overwritten_ranges) {
-            if (!merged.empty() && range.first <= merged.back().second) {
-                merged.back().second = (std::max)(merged.back().second, range.second);
+        boost::container::small_vector<GpuBufferOverwriteRange, 4> updated;
+        DAddr pending = begin;
+        const auto append = [&updated](DAddr seg_begin, DAddr seg_end, u64 seg_tick) {
+            if (seg_begin >= seg_end) {
+                return;
+            }
+            if (!updated.empty() && updated.back().end == seg_begin &&
+                updated.back().tick == seg_tick) {
+                updated.back().end = seg_end;
             } else {
-                merged.push_back(range);
+                updated.push_back(GpuBufferOverwriteRange{seg_begin, seg_end, seg_tick});
+            }
+        };
+        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+            if (range.end <= pending) {
+                append(range.begin, range.end, range.tick);
+                continue;
+            }
+            if (range.begin >= end) {
+                if (pending < end) {
+                    append(pending, end, tick);
+                    pending = end;
+                }
+                append(range.begin, range.end, range.tick);
+                continue;
+            }
+            if (range.begin < pending) {
+                append(range.begin, pending, range.tick);
+            } else if (pending < range.begin) {
+                append(pending, range.begin, tick);
+            }
+            const DAddr overlap_begin = (std::max)(range.begin, pending);
+            const DAddr overlap_end = (std::min)(range.end, end);
+            append(overlap_begin, overlap_end, (std::max)(range.tick, tick));
+            pending = overlap_end;
+            if (range.end > end) {
+                append(end, range.end, range.tick);
             }
         }
-        gpu_buffer_overwritten_ranges = std::move(merged);
-        return gpu_buffer_overwritten_ranges.size() == 1 &&
-               gpu_buffer_overwritten_ranges.front().first <= image_begin &&
-               image_end <= gpu_buffer_overwritten_ranges.front().second;
+        if (pending < end) {
+            append(pending, end, tick);
+        }
+        gpu_buffer_overwritten_ranges.assign(updated.begin(), updated.end());
+        return IsRangeGpuBufferOverwritten(image_begin, image_end);
+    }
+
+    /// Drops [begin, end) from buffer-overwritten ranges strictly older than `newer_tick`.
+    void RetireGpuBufferOverwrites(DAddr begin, DAddr end, u64 newer_tick) {
+        if (begin >= end || gpu_buffer_overwritten_ranges.empty()) {
+            return;
+        }
+        boost::container::small_vector<GpuBufferOverwriteRange, 2> remaining;
+        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+            if (range.tick >= newer_tick || range.end <= begin || end <= range.begin) {
+                remaining.push_back(range);
+                continue;
+            }
+            if (range.begin < begin) {
+                remaining.push_back(GpuBufferOverwriteRange{range.begin, begin, range.tick});
+            }
+            if (end < range.end) {
+                remaining.push_back(GpuBufferOverwriteRange{end, range.end, range.tick});
+            }
+        }
+        gpu_buffer_overwritten_ranges = std::move(remaining);
     }
 
     [[nodiscard]] bool IsRangeGpuBufferOverwritten(DAddr begin, DAddr end) const noexcept {
         if (begin >= end || gpu_buffer_overwritten_ranges.empty()) {
             return false;
         }
-        return std::ranges::any_of(gpu_buffer_overwritten_ranges, [begin, end](const auto& range) {
-            return range.first <= begin && end <= range.second;
-        });
+        DAddr cursor = begin;
+        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+            if (range.end <= cursor) {
+                continue;
+            }
+            if (range.begin > cursor) {
+                return false;
+            }
+            cursor = (std::max)(cursor, range.end);
+            if (cursor >= end) {
+                return true;
+            }
+        }
+        return cursor >= end;
     }
 
     void CheckBadOverlapState();
@@ -192,8 +263,9 @@ struct ImageBase {
     std::vector<u64> cpu_replaced_layers;
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     /// Contiguous guest byte ranges [begin, end) overwritten by GPU buffer writes or DMA copies
-    /// while GpuModified remained set. Cleared by MarkModification.
-    boost::container::small_vector<std::pair<DAddr, DAddr>, 2> gpu_buffer_overwritten_ranges;
+    /// while GpuModified remained set, tagged with the texture tick at the overwrite. Cleared by
+    /// MarkModification and retired per-range when a newer alias copies over them.
+    boost::container::small_vector<GpuBufferOverwriteRange, 2> gpu_buffer_overwritten_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
     /// Its scaled copy got no memory: the image stays at its own size and never asks again.

@@ -4126,6 +4126,11 @@ TEST_CASE("PopAsyncFlushes reports the device ranges it landed in guest memory",
     f.cache->CommitAsyncFlushes();
     f.runtime.Finish();
 
+    CHECK(f.cache->HasPendingDownloadMatching(
+        1, [](DAddr addr, size_t size) { return addr < 0x20800 && addr + size > 0x20400; }));
+    CHECK_FALSE(f.cache->HasPendingDownloadMatching(
+        1, [](DAddr addr, size_t size) { return addr < 0x31000 && addr + size > 0x30000; }));
+
     Cache::LandedBufferRanges landed;
     f.cache->PopAsyncFlushes(&landed);
     REQUIRE(landed.size() == 1);

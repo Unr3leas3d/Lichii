@@ -168,8 +168,24 @@ struct ReportingBufferCache : Cache {
 
     std::vector<LandedBufferRange> next_landed;
     std::atomic<u64>* bump_texture_tick{};
+    std::mutex* texture_mutex{};
+    bool texture_lock_held_during_pop{};
+
+    template <typename Predicate>
+    bool HasPendingDownloadMatching(size_t, Predicate&& predicate) const {
+        return std::ranges::any_of(next_landed, [&](const LandedBufferRange& range) {
+            return predicate(range.addr, range.size);
+        });
+    }
 
     void PopAsyncFlushes(LandedBufferRanges* landed = nullptr) {
+        if (texture_mutex != nullptr) {
+            if (texture_mutex->try_lock()) {
+                texture_mutex->unlock();
+            } else {
+                texture_lock_held_during_pop = true;
+            }
+        }
         if (bump_texture_tick != nullptr) {
             bump_texture_tick->fetch_add(1, std::memory_order_relaxed);
         }
@@ -513,31 +529,54 @@ TEST_CASE("Fence buffer flushes notify overlapping texture pages before fence ca
     Core::System system;
     Tegra::GPU gpu{system, false, false};
     Null::RasterizerNull rasterizer{gpu};
-    NotifyingTextureCache texture;
-    ReportingBufferCache buffer;
-    Cache query;
-    Submission submission;
-    texture.buffer_mutex = &buffer.mutex;
-    texture.page_filter.Mark(0x10000, 0x1000);
-    buffer.next_landed = {{0x10400, 0x800, std::nullopt},
-                          {0x10c00, 0x200, u64{41}},
-                          {0x20000, 0x1000, u64{41}}};
-    buffer.bump_texture_tick = &texture.mod_tick;
-
     const auto previous = Settings::values.gpu_fence_behavior.GetValue();
     SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
     Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
 
-    size_t overwrites_at_callback = 0;
-    {
-        NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
-        manager.SignalFence([&] { overwrites_at_callback = texture.overwrites.size(); });
-        manager.WaitPendingFences(true);
+    SECTION("Overlapping texture pages hold texture lock atomically across pop and notification") {
+        NotifyingTextureCache texture;
+        ReportingBufferCache buffer;
+        Cache query;
+        Submission submission;
+        texture.buffer_mutex = &buffer.mutex;
+        buffer.texture_mutex = &texture.mutex;
+        texture.page_filter.Mark(0x10000, 0x1000);
+        buffer.next_landed = {{0x10400, 0x800, std::nullopt},
+                              {0x10c00, 0x200, u64{41}},
+                              {0x20000, 0x1000, u64{41}}};
+        buffer.bump_texture_tick = &texture.mod_tick;
+
+        size_t overwrites_at_callback = 0;
+        {
+            NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+            manager.SignalFence([&] { overwrites_at_callback = texture.overwrites.size(); });
+            manager.WaitPendingFences(true);
+        }
+        CHECK(overwrites_at_callback == 2);
+        CHECK(buffer.texture_lock_held_during_pop);
+        CHECK(texture.buffer_lock_held);
+        CHECK(texture.ModificationTick() > 42);
+        CHECK(texture.overwrites ==
+              std::vector<NotifyingTextureCache::Overwrite>{{0x10400, 0x800, u64{42}},
+                                                            {0x10c00, 0x200, u64{41}}});
     }
-    CHECK(overwrites_at_callback == 2);
-    CHECK_FALSE(texture.buffer_lock_held);
-    CHECK(texture.ModificationTick() > 42);
-    CHECK(texture.overwrites ==
-          std::vector<NotifyingTextureCache::Overwrite>{{0x10400, 0x800, u64{42}},
-                                                        {0x10c00, 0x200, u64{41}}});
+
+    SECTION("Non-overlapping buffer flushes do not contend on texture_cache.mutex") {
+        NotifyingTextureCache texture;
+        ReportingBufferCache buffer;
+        Cache query;
+        Submission submission;
+        texture.buffer_mutex = &buffer.mutex;
+        buffer.texture_mutex = &texture.mutex;
+        texture.page_filter.Mark(0x10000, 0x1000);
+        buffer.next_landed = {{0x20000, 0x1000, u64{41}}};
+
+        {
+            NotifyFenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+            manager.SignalFence([] {});
+            manager.WaitPendingFences(true);
+        }
+        CHECK_FALSE(buffer.texture_lock_held_during_pop);
+        CHECK(texture.overwrites.empty());
+    }
 }

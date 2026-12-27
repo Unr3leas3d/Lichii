@@ -777,6 +777,45 @@ public:
     void PopAsyncFlushes(LandedBufferRanges* landed_ranges = nullptr);
     void PopAsyncBuffers(LandedBufferRanges* landed_ranges = nullptr);
 
+    /// Returns whether any completed read download or pending fence download within the next
+    /// `fence_pops` async flushes matches `predicate(device_addr, size)`.
+    template <typename Predicate>
+    [[nodiscard]] bool HasPendingDownloadMatching(size_t fence_pops, Predicate&& predicate) {
+        bool hit = false;
+        for (ReadDownload& download : read_downloads) {
+            if (!ResolvePendingReadDownload(download) || !runtime.IsFree(download.tick)) {
+                break;
+            }
+            download.write_ranges.ForEach([&](DAddr start, DAddr end) {
+                if (!hit && predicate(start, static_cast<size_t>(end - start))) {
+                    hit = true;
+                }
+            });
+            if (hit) {
+                return true;
+            }
+        }
+        size_t download_index = 0;
+        const size_t limit = (std::min)(fence_pops, async_buffers.size());
+        for (size_t i = 0; i < limit; ++i) {
+            if (!async_buffers[i].has_value()) {
+                continue;
+            }
+            if (download_index >= pending_download_ranges.size()) {
+                break;
+            }
+            pending_download_ranges[download_index++].ForEach([&](DAddr start, DAddr end) {
+                if (!hit && predicate(start, static_cast<size_t>(end - start))) {
+                    hit = true;
+                }
+            });
+            if (hit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// gpu_written_dest: the destination ranges that took GPU-written bytes, which guest memory
     /// doesn't hold until they are downloaded
     bool DMACopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount,

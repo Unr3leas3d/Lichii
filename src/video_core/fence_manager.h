@@ -584,17 +584,18 @@ private:
                     texture_cache.PopAsyncFlushes();
                 }
             }
-            boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
             if (buffer_pops != 0) {
-                std::scoped_lock lock{buffer_cache.mutex};
-                for (const Released& released : batch) {
-                    if ((released.flushes.committed & BufferFlushes) == 0) {
-                        continue;
-                    }
-                    PopBufferFlush(landed_buffers, released.flushes.texture_tick);
-                }
+                PopAndNotifyBufferFlushes(
+                    buffer_pops,
+                    [this, &batch](boost::container::small_vector<LandedBufferEntry, 8>& landed) {
+                        for (const Released& released : batch) {
+                            if ((released.flushes.committed & BufferFlushes) == 0) {
+                                continue;
+                            }
+                            PopBufferFlush(landed, released.flushes.texture_tick);
+                        }
+                    });
             }
-            NotifyTextureCacheBufferOverwrites(landed_buffers);
             VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
@@ -682,6 +683,36 @@ private:
         }
     }
 
+    bool HasPendingBufferTextureOverlap(size_t buffer_pops) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          buffer_cache.HasPendingDownloadMatching(
+                              size_t{}, [](DAddr, size_t) { return false; });
+                      }) {
+            return buffer_cache.HasPendingDownloadMatching(
+                buffer_pops, [this](DAddr addr, size_t size) {
+                    return texture_cache.page_filter.Any(addr, size);
+                });
+        } else {
+            return false;
+        }
+    }
+
+    void NotifyTextureCacheBufferOverwritesLocked(
+        const boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers) {
+        if constexpr (requires {
+                          texture_cache.page_filter.Any(DAddr{}, size_t{});
+                          texture_cache.NoteBufferOverwrite(DAddr{}, size_t{},
+                                                            std::optional<u64>{});
+                      }) {
+            for (const LandedBufferEntry& entry : landed_buffers) {
+                if (texture_cache.page_filter.Any(entry.addr, entry.size)) {
+                    texture_cache.NoteBufferOverwrite(entry.addr, entry.size, entry.texture_tick);
+                }
+            }
+        }
+    }
+
     void NotifyTextureCacheBufferOverwrites(
         const boost::container::small_vector<LandedBufferEntry, 8>& landed_buffers) {
         if constexpr (requires {
@@ -697,11 +728,34 @@ private:
                 return;
             }
             std::scoped_lock lock{texture_cache.mutex};
-            for (const LandedBufferEntry& entry : landed_buffers) {
-                if (texture_cache.page_filter.Any(entry.addr, entry.size)) {
-                    texture_cache.NoteBufferOverwrite(entry.addr, entry.size, entry.texture_tick);
+            NotifyTextureCacheBufferOverwritesLocked(landed_buffers);
+        }
+    }
+
+    template <typename PopFn>
+    void PopAndNotifyBufferFlushes(size_t buffer_pops, PopFn&& pop_fn) {
+        boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
+        bool notified = false;
+        {
+            std::unique_lock buffer_lock{buffer_cache.mutex};
+            std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+            if (HasPendingBufferTextureOverlap(buffer_pops)) {
+                if (!texture_lock.try_lock()) {
+                    // Acquire both locks simultaneously (same deadlock-free pattern as ShouldWait
+                    // and RasterizerVulkan) so buffer landing and texture notification are atomic
+                    // against concurrent texture writebacks without introducing a nested lock order.
+                    buffer_lock.unlock();
+                    std::lock(buffer_lock, texture_lock);
                 }
             }
+            pop_fn(landed_buffers);
+            if (texture_lock.owns_lock()) {
+                NotifyTextureCacheBufferOverwritesLocked(landed_buffers);
+                notified = true;
+            }
+        }
+        if (!notified) {
+            NotifyTextureCacheBufferOverwrites(landed_buffers);
         }
     }
 
@@ -712,12 +766,11 @@ private:
             texture_cache.PopAsyncFlushes();
         }
         if (pending.committed & BufferFlushes) {
-            boost::container::small_vector<LandedBufferEntry, 8> landed_buffers;
-            {
-                std::scoped_lock lock{buffer_cache.mutex};
-                PopBufferFlush(landed_buffers, pending.texture_tick);
-            }
-            NotifyTextureCacheBufferOverwrites(landed_buffers);
+            PopAndNotifyBufferFlushes(
+                1, [this, tick = pending.texture_tick](
+                       boost::container::small_vector<LandedBufferEntry, 8>& landed) {
+                    PopBufferFlush(landed, tick);
+                });
         }
         query_cache.PopAsyncFlushes();
     }

@@ -668,16 +668,6 @@ private:
                                           entry.texture_tick ? entry.texture_tick
                                                              : fallback_texture_tick});
             }
-        } else if constexpr (requires {
-                                 buffer_cache.PopAsyncFlushes(
-                                     static_cast<boost::container::small_vector<
-                                         std::pair<DAddr, size_t>, 8>*>(nullptr));
-                             }) {
-            boost::container::small_vector<std::pair<DAddr, size_t>, 8> fence_landed;
-            buffer_cache.PopAsyncFlushes(&fence_landed);
-            for (const auto& [addr, size] : fence_landed) {
-                landed_buffers.push_back({addr, size, fallback_texture_tick});
-            }
         } else {
             buffer_cache.PopAsyncFlushes();
         }

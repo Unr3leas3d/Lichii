@@ -6507,6 +6507,24 @@ TEST_CASE("Full buffer overwrite clears GpuModified and protects queued async im
     CHECK(std::ranges::all_of(landed, [](u8 value) { return value == 0x42; }));
 }
 
+TEST_CASE("A read of an image that is GPU and CPU modified rearms its trap on the next GPU write",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    const std::vector<u8> pixels(Access::Image(cache, id).unswizzled_size_bytes, 0x11);
+    Access::WriteGpu(cache, id, pixels);
+    REQUIRE_FALSE(Access::WouldArm(cache, 0x10000));
+
+    Access::Image(cache, id).flags |= VideoCommon::ImageFlagBits::CpuModified;
+    CHECK(cache.GetFlushArea(0x10000, sizeof(u32)).has_value());
+    CHECK(Access::Info(cache, id).forced_flushed);
+    REQUIRE(Access::WouldArm(cache, 0x10000));
+
+    Access::WriteGpu(cache, id, pixels);
+    CHECK_FALSE(Access::WouldArm(cache, 0x10000));
+}
+
 TEST_CASE("Stale fence buffer overwrite ignores newer images and RT fast path clears exclusions",
           "[video_core][texture_cache][buffer_overwrite]") {
     Fixture f;

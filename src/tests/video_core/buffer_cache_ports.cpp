@@ -4204,6 +4204,20 @@ TEST_CASE("PopAsyncFlushes reports the device ranges it landed in guest memory",
     CHECK(f.bytes[0x10400] == 0x77);
 }
 
+TEST_CASE("Pending download matching sees read downloads the GPU hasn't finished",
+          "[buffer_ports][buffer_overwrite]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    Access::MarkWritten(*f.cache, id, 0x20400, 0x800);
+    f.cache->DownloadMemoryForRead(0x20400, 0x800);
+    REQUIRE_FALSE(f.runtime.IsFree(f.runtime.submitted_tick));
+
+    CHECK(f.cache->HasPendingDownloadMatching(
+        0, [](DAddr addr, size_t size) { return addr < 0x20c00 && addr + size > 0x20400; }));
+    CHECK_FALSE(f.cache->HasPendingDownloadMatching(
+        0, [](DAddr addr, size_t size) { return addr < 0x31000 && addr + size > 0x30000; }));
+}
+
 TEST_CASE("PopAsyncFlushes reports only bytes actually written past pending CPU writes",
           "[buffer_ports][buffer_overwrite]") {
     SECTION("Full pending CPU write skips landing and reports nothing") {

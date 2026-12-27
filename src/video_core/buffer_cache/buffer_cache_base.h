@@ -777,15 +777,14 @@ public:
     void PopAsyncFlushes(LandedBufferRanges* landed_ranges = nullptr);
     void PopAsyncBuffers(LandedBufferRanges* landed_ranges = nullptr);
 
-    /// Returns whether any completed read download or pending fence download within the next
-    /// `fence_pops` async flushes matches `predicate(device_addr, size)`.
+    /// Returns whether any queued read download or pending fence download within the next
+    /// `fence_pops` async flushes matches `predicate(device_addr, size)`. Unfinished read
+    /// downloads count: the GPU can finish them before the pop.
     template <typename Predicate>
-    [[nodiscard]] bool HasPendingDownloadMatching(size_t fence_pops, Predicate&& predicate) {
+    [[nodiscard]] bool HasPendingDownloadMatching(size_t fence_pops,
+                                                  Predicate&& predicate) const {
         bool hit = false;
-        for (ReadDownload& download : read_downloads) {
-            if (!ResolvePendingReadDownload(download) || !runtime.IsFree(download.tick)) {
-                break;
-            }
+        for (const ReadDownload& download : read_downloads) {
             download.write_ranges.ForEach([&](DAddr start, DAddr end) {
                 if (!hit && predicate(start, static_cast<size_t>(end - start))) {
                     hit = true;

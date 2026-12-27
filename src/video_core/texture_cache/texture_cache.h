@@ -4080,7 +4080,7 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->preemtive = false;
     };
     ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
-        if (!IsDownloadable(image)) {
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
             return;
         }
         const bool is_sparse = True(image.flags & ImageFlagBits::Sparse);

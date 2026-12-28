@@ -306,9 +306,10 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     void NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size,
                                   u64 overwrite_tick);
 
-    /// Retires buffer overwrites strictly older than `src.modification_tick` across `src`'s guest
-    /// range and propagates `src`'s remaining buffer overwrites to `dst`.
-    void SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase& src);
+    /// Retires buffer overwrites strictly older than `src`'s per-range content ticks across
+    /// `src`'s guest range, updates `dst`'s per-range content ticks from `dst_base_tick`, and
+    /// propagates `src`'s remaining buffer overwrites to `dst`.
+    void SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase& src, u64 dst_base_tick);
 
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
@@ -1199,6 +1200,8 @@ private:
         WritebackRanges::TickedRanges keep_ticks{};
         /// Modification tick of the written-back image's contents.
         u64 tick{};
+        /// Per-range content ticks when a partial alias sync left subranges older than `tick`.
+        boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges{};
         /// The image's address space: gpu_addr is in it, whichever channel is bound on landing.
         size_t address_space{};
         bool gob_view{};

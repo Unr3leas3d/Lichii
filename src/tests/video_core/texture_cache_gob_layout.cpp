@@ -6783,6 +6783,107 @@ TEST_CASE("Alias sync retires older buffer overwrites and keeps newer ones",
                                   [](u8 byte) { return byte == 0x5A; }));
         CHECK(f.bytes[layer_stride] == 0xCC);
     }
+
+    SECTION("Late buffer landing after partial alias sync still protects the untouched layer") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        // Array is written at tick 1, buffer write on layer 0 records tick 1, layer 1 alias is
+        // written at tick 2 and synced into the array BEFORE the layer 0 buffer lands.
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000, tick);
+
+        // Layer 0 still held tick-1 contents, so the late tick-1 landing protects it while
+        // flushing layer 1 still writes layer 1's newer tick-2 contents.
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(f.bytes[layer_stride] == 0xCC);
+    }
+
+    SECTION("Control: late buffer landing across both layers protects layer 0 but not newer layer 1") {
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // A late tick-1 buffer landing spanning both layers covers layer 0 (tick 1) without
+        // suppressing layer 1 (tick 2).
+        std::memset(f.bytes, 0x5A, 2 * layer_stride);
+        cache.NoteBufferOverwrite(image_cpu, 2 * layer_stride, tick);
+
+        CHECK(VideoCommon::True(Access::Image(cache, array_image).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        CHECK_FALSE(cache.GetFlushArea(image_cpu, sizeof(u32)).has_value());
+        const auto layer1_area = cache.GetFlushArea(image_cpu + layer_stride, sizeof(u32));
+        REQUIRE(layer1_area.has_value());
+        // Download array_image directly (preventing layer1_alias from masking a missed layer 1).
+        Access::Image(cache, layer1_alias).flags &= ~VideoCommon::ImageFlagBits::GpuModified;
+        cache.DownloadMemory(layer1_area->start_address,
+                             layer1_area->end_address - layer1_area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, layer_stride},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
+    }
 }
 
 TEST_CASE("Staged async image snapshots keep tick-bounded buffer overwrites across newer writes",
@@ -6940,5 +7041,52 @@ TEST_CASE("Staged async image snapshots keep tick-bounded buffer overwrites acro
                                   [](u8 byte) { return byte == 0x5A; }));
         CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
                                   [](u8 byte) { return byte == 0x11; }));
+    }
+
+    SECTION("Staged download after partial alias sync preserves untouched layer on late landing") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        f.runtime.image_copies.emplace();
+        f.runtime.copy_image_bytes = true;
+        auto& cache = *f.cache;
+
+        auto array_info = MakeInfo();
+        array_info.resources.layers = 2;
+        array_info.layer_stride = VideoCommon::CalculateLayerStride(array_info);
+        array_info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(array_info);
+        const auto array_image = Access::Insert(cache, array_info, image_gpu, image_cpu);
+        const size_t layer_stride = static_cast<size_t>(array_info.layer_stride);
+        REQUIRE(layer_stride == 0x4000);
+        const auto layer1_alias =
+            Access::Insert(cache, MakeInfo(), image_gpu + layer_stride, image_cpu + layer_stride);
+        REQUIRE(VideoCommon::AddImageAlias(Access::Image(cache, array_image),
+                                           Access::Image(cache, layer1_alias), array_image,
+                                           layer1_alias));
+
+        Access::WriteGpu(
+            cache, array_image,
+            std::vector<u8>(Access::Image(cache, array_image).unswizzled_size_bytes, 0x11));
+        const u64 tick = cache.ModificationTick();
+
+        Access::WriteGpu(
+            cache, layer1_alias,
+            std::vector<u8>(Access::Image(cache, layer1_alias).unswizzled_size_bytes, 0xCC));
+        Access::PrepareRead(cache, array_image);
+
+        // Stage the partially-synced array, retire it, then land a late tick-1 buffer write across
+        // both layers: layer 0 (tick 1) must stay 0x5A while layer 1 (tick 2) lands 0xCC.
+        Access::QueueDownload(cache, array_image);
+        cache.CommitAsyncFlushes();
+        Access::Delete(cache, array_image);
+
+        std::memset(f.bytes, 0x5A, 2 * layer_stride);
+        cache.NoteBufferOverwrite(image_cpu, 2 * layer_stride, tick);
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, layer_stride},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + layer_stride, layer_stride},
+                                  [](u8 byte) { return byte == 0xCC; }));
     }
 }

@@ -19,6 +19,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/types.h"
+#include "video_core/texture_cache/writeback_ranges.h"
 
 namespace VideoCommon {
 
@@ -123,30 +124,10 @@ struct ImageBase {
         return gpu_addr < overlap_end && overlap_gpu_addr < gpu_addr_end;
     }
 
-    struct GpuBufferOverwriteRange {
-        DAddr begin{};
-        DAddr end{};
-        u64 tick{};
-
-        bool operator==(const GpuBufferOverwriteRange&) const = default;
-    };
-
-    /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies at
-    /// texture tick `tick` while GpuModified stayed set. Returns true when the entire image range
-    /// is covered.
-    bool NoteGpuBufferOverwrite(DAddr begin, DAddr end, u64 tick) {
-        if (begin >= end || cpu_addr >= cpu_addr_end ||
-            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
-            return false;
-        }
-        const DAddr image_begin = static_cast<DAddr>(cpu_addr);
-        const DAddr image_end = static_cast<DAddr>(cpu_addr_end);
-        begin = (std::max)(begin, image_begin);
-        end = (std::min)(end, image_end);
-        if (begin >= end) {
-            return false;
-        }
-        boost::container::small_vector<GpuBufferOverwriteRange, 4> updated;
+    static void UpsertTickRange(
+        boost::container::small_vector<WritebackRanges::TickedRange, 2>& ranges, DAddr begin,
+        DAddr end, u64 tick, bool take_max) {
+        boost::container::small_vector<WritebackRanges::TickedRange, 4> updated;
         DAddr pending = begin;
         const auto append = [&updated](DAddr seg_begin, DAddr seg_end, u64 seg_tick) {
             if (seg_begin >= seg_end) {
@@ -156,10 +137,10 @@ struct ImageBase {
                 updated.back().tick == seg_tick) {
                 updated.back().end = seg_end;
             } else {
-                updated.push_back(GpuBufferOverwriteRange{seg_begin, seg_end, seg_tick});
+                updated.push_back(WritebackRanges::TickedRange{seg_begin, seg_end, seg_tick});
             }
         };
-        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+        for (const WritebackRanges::TickedRange& range : ranges) {
             if (range.end <= pending) {
                 append(range.begin, range.end, range.tick);
                 continue;
@@ -179,7 +160,7 @@ struct ImageBase {
             }
             const DAddr overlap_begin = (std::max)(range.begin, pending);
             const DAddr overlap_end = (std::min)(range.end, end);
-            append(overlap_begin, overlap_end, (std::max)(range.tick, tick));
+            append(overlap_begin, overlap_end, take_max ? (std::max)(range.tick, tick) : tick);
             pending = overlap_end;
             if (range.end > end) {
                 append(end, range.end, range.tick);
@@ -188,8 +169,103 @@ struct ImageBase {
         if (pending < end) {
             append(pending, end, tick);
         }
-        gpu_buffer_overwritten_ranges.assign(updated.begin(), updated.end());
+        ranges.assign(updated.begin(), updated.end());
+    }
+
+    /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies at
+    /// texture tick `tick` while GpuModified stayed set. Returns true when the entire image range
+    /// is covered.
+    bool NoteGpuBufferOverwrite(DAddr begin, DAddr end, u64 tick) {
+        if (begin >= end || cpu_addr >= cpu_addr_end ||
+            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+            return false;
+        }
+        const DAddr image_begin = static_cast<DAddr>(cpu_addr);
+        const DAddr image_end = static_cast<DAddr>(cpu_addr_end);
+        begin = (std::max)(begin, image_begin);
+        end = (std::min)(end, image_end);
+        if (begin >= end) {
+            return false;
+        }
+        UpsertTickRange(gpu_buffer_overwritten_ranges, begin, end, tick, true);
         return IsRangeGpuBufferOverwritten(image_begin, image_end);
+    }
+
+    /// Updates [begin, end) in `content_tick_ranges` to `tick` (clamped to the contiguous image
+    /// range), initializing the partition from `base_tick` if it was previously uniform.
+    void SetContentTickRange(DAddr begin, DAddr end, u64 tick, u64 base_tick) {
+        if (begin >= end || cpu_addr >= cpu_addr_end ||
+            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+            return;
+        }
+        const DAddr image_begin = static_cast<DAddr>(cpu_addr);
+        const DAddr image_end = static_cast<DAddr>(cpu_addr_end);
+        begin = (std::max)(begin, image_begin);
+        end = (std::min)(end, image_end);
+        if (begin >= end) {
+            return;
+        }
+        if (content_tick_ranges.empty()) {
+            content_tick_ranges.push_back(
+                WritebackRanges::TickedRange{image_begin, image_end, base_tick});
+        }
+        UpsertTickRange(content_tick_ranges, begin, end, tick, false);
+    }
+
+    /// Collapses `content_tick_ranges` back to the empty uniform representation when a single
+    /// range covers the whole image at `uniform_tick`.
+    void CollapseUniformContentTicks(u64 uniform_tick) noexcept {
+        if (content_tick_ranges.size() == 1 &&
+            content_tick_ranges.front().begin == static_cast<DAddr>(cpu_addr) &&
+            content_tick_ranges.front().end == static_cast<DAddr>(cpu_addr_end) &&
+            content_tick_ranges.front().tick == uniform_tick) {
+            content_tick_ranges.clear();
+        }
+    }
+
+    template <typename Func>
+    void ForEachContentTickRange(Func&& func) const {
+        if (cpu_addr >= cpu_addr_end ||
+            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+            return;
+        }
+        if (content_tick_ranges.empty()) {
+            func(static_cast<DAddr>(cpu_addr), static_cast<DAddr>(cpu_addr_end), modification_tick);
+            return;
+        }
+        for (const WritebackRanges::TickedRange& range : content_tick_ranges) {
+            func(range.begin, range.end, range.tick);
+        }
+    }
+
+    template <typename Func>
+    void ForEachRangeAtOrBeforeTick(DAddr begin, DAddr end, u64 max_tick, Func&& func) const {
+        if (begin >= end || cpu_addr >= cpu_addr_end ||
+            True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+            return;
+        }
+        begin = (std::max)(begin, static_cast<DAddr>(cpu_addr));
+        end = (std::min)(end, static_cast<DAddr>(cpu_addr_end));
+        if (begin >= end) {
+            return;
+        }
+        if (content_tick_ranges.empty()) {
+            if (modification_tick <= max_tick) {
+                func(begin, end);
+            }
+            return;
+        }
+        for (const WritebackRanges::TickedRange& range : content_tick_ranges) {
+            if (range.end <= begin) {
+                continue;
+            }
+            if (range.begin >= end) {
+                break;
+            }
+            if (range.tick <= max_tick) {
+                func((std::max)(begin, range.begin), (std::min)(end, range.end));
+            }
+        }
     }
 
     /// Drops [begin, end) from buffer-overwritten ranges strictly older than `newer_tick`.
@@ -197,17 +273,17 @@ struct ImageBase {
         if (begin >= end || gpu_buffer_overwritten_ranges.empty()) {
             return;
         }
-        boost::container::small_vector<GpuBufferOverwriteRange, 2> remaining;
-        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+        boost::container::small_vector<WritebackRanges::TickedRange, 2> remaining;
+        for (const WritebackRanges::TickedRange& range : gpu_buffer_overwritten_ranges) {
             if (range.tick >= newer_tick || range.end <= begin || end <= range.begin) {
                 remaining.push_back(range);
                 continue;
             }
             if (range.begin < begin) {
-                remaining.push_back(GpuBufferOverwriteRange{range.begin, begin, range.tick});
+                remaining.push_back(WritebackRanges::TickedRange{range.begin, begin, range.tick});
             }
             if (end < range.end) {
-                remaining.push_back(GpuBufferOverwriteRange{end, range.end, range.tick});
+                remaining.push_back(WritebackRanges::TickedRange{end, range.end, range.tick});
             }
         }
         gpu_buffer_overwritten_ranges = std::move(remaining);
@@ -218,7 +294,7 @@ struct ImageBase {
             return false;
         }
         DAddr cursor = begin;
-        for (const GpuBufferOverwriteRange& range : gpu_buffer_overwritten_ranges) {
+        for (const WritebackRanges::TickedRange& range : gpu_buffer_overwritten_ranges) {
             if (range.end <= cursor) {
                 continue;
             }
@@ -269,7 +345,11 @@ struct ImageBase {
     /// Contiguous guest byte ranges [begin, end) overwritten by GPU buffer writes or DMA copies
     /// while GpuModified remained set, tagged with the texture tick at the overwrite. Cleared by
     /// MarkModification and retired per-range when a newer alias copies over them.
-    boost::container::small_vector<GpuBufferOverwriteRange, 2> gpu_buffer_overwritten_ranges;
+    boost::container::small_vector<WritebackRanges::TickedRange, 2> gpu_buffer_overwritten_ranges;
+    /// Per-range content modification ticks when a partial alias sync or join updates only part of
+    /// a contiguous image while raising `modification_tick`. Empty in the uniform case (whole
+    /// image holds `modification_tick`). Cleared by MarkModification.
+    boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
     /// Its scaled copy got no memory: the image stays at its own size and never asks again.

@@ -10,6 +10,7 @@
 #include <boost/container/small_vector.hpp>
 #include "common/common_types.h"
 #include "common/slot_vector.h"
+#include "video_core/texture_cache/writeback_ranges.h"
 
 namespace VideoCommon {
 
@@ -29,6 +30,9 @@ struct PendingImageDownload {
     /// of the live image so later GPU writes clearing the image's overwrite ranges don't let this
     /// older staged snapshot overwrite landed buffer bytes.
     boost::container::small_vector<std::pair<DAddr, DAddr>, 2> buffer_keep{};
+    /// Snapshotted per-range content ticks when a partial alias sync gave this staged download
+    /// non-uniform layer/subrange ticks; empty means the whole snapshot holds `tick`.
+    boost::container::small_vector<WritebackRanges::TickedRange, 2> content_tick_ranges{};
 
     Image& GetImage(Common::SlotVector<Image>& images) const {
         return retired_image ? *retired_image : images[object_id];

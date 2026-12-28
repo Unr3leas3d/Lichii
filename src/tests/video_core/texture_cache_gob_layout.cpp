@@ -6784,3 +6784,161 @@ TEST_CASE("Alias sync retires older buffer overwrites and keeps newer ones",
         CHECK(f.bytes[layer_stride] == 0xCC);
     }
 }
+
+TEST_CASE("Staged async image snapshots keep tick-bounded buffer overwrites across newer writes",
+          "[video_core][texture_cache][buffer_overwrite]") {
+    constexpr GPUVAddr image_gpu = 0x100000;
+    constexpr DAddr image_cpu = 0x10000;
+
+    SECTION("T1 staged download, T2 buffer overwrite, T3 GPU write: T1 pop keeps T2 bytes") {
+        const bool via_dma_copy = GENERATE(false, true);
+        CAPTURE(via_dma_copy);
+
+        Fixture f;
+        f.runtime.immediate_downloads = true;
+        f.runtime.separate_downloads = true;
+        f.runtime.allow_finish = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        // T1: GPU writes image and commits an async download snapshot.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        // T2: Newer buffer/DMA bytes land over the first page of the image.
+        std::memset(f.bytes, 0x5A, 0x1000);
+        if (via_dma_copy) {
+            const std::array<std::pair<DAddr, size_t>, 1> gpu_written{{{image_cpu, 0x1000}}};
+            cache.WriteDmaCopy(0x108000, image_gpu, 0x1000, gpu_written);
+        } else {
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        }
+
+        // T3: A newer GPU write clears the live image's exclusions and rearms read traps.
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        // Popping the older T1 snapshot must not overwrite T2's landed buffer bytes with 0x11.
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+
+        // T3 remains authoritative and flushes across the entire image on the next CPU read.
+        CHECK(VideoCommon::True(Access::Image(cache, id).flags &
+                                VideoCommon::ImageFlagBits::GpuModified));
+        const auto area = cache.GetFlushArea(image_cpu, sizeof(u32));
+        REQUIRE(area.has_value());
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x33; }));
+    }
+
+    SECTION("Control: older buffer overwrite protects T1 snapshot but not newer T3 snapshot") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        const u64 t1_tick = cache.ModificationTick();
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        Access::QueueDownload(cache, id);
+        cache.CommitAsyncFlushes();
+
+        // Buffer overwrite produced at t1_tick lands late: newer than T1, older than T3.
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000, t1_tick);
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+
+        f.runtime.completed_tick = 2;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, image_size},
+                                  [](u8 byte) { return byte == 0x33; }));
+    }
+
+    SECTION("Buffer overwrite recorded before commit survives a later GPU write before pop") {
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        std::memset(f.bytes, 0x5A, 0x1000);
+        cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        cache.CommitAsyncFlushes();
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x33));
+        CHECK(Access::Image(cache, id).gpu_buffer_overwritten_ranges.empty());
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+
+    SECTION("Retired committed or uncommitted download still preserves newer landed buffer bytes") {
+        const bool delete_before_commit = GENERATE(false, true);
+        CAPTURE(delete_before_commit);
+
+        Fixture f;
+        f.runtime.separate_downloads = true;
+        auto& cache = *f.cache;
+
+        const auto id = Access::Insert(cache, MakeInfo(), image_gpu, image_cpu);
+        const size_t image_size = static_cast<size_t>(Access::Image(cache, id).guest_size_bytes);
+        REQUIRE(image_size == 0x4000);
+
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x11));
+        Access::QueueDownload(cache, id);
+        if (delete_before_commit) {
+            Access::Delete(cache, id);
+            std::memset(f.bytes, 0x5A, 0x1000);
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+            cache.CommitAsyncFlushes();
+        } else {
+            cache.CommitAsyncFlushes();
+            Access::Delete(cache, id);
+            std::memset(f.bytes, 0x5A, 0x1000);
+            cache.NoteBufferOverwrite(image_cpu, 0x1000);
+        }
+
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+        CHECK(std::ranges::all_of(std::span{f.bytes, 0x1000},
+                                  [](u8 byte) { return byte == 0x5A; }));
+        CHECK(std::ranges::all_of(std::span{f.bytes + 0x1000, image_size - 0x1000},
+                                  [](u8 byte) { return byte == 0x11; }));
+    }
+}

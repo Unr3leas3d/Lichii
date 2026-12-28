@@ -31,8 +31,36 @@
 // base's vtable and abort as it does for the renderers' managers.
 namespace SplitFenceWaitTest {
 
-struct Cache {
-    std::mutex mutex;
+struct TrackingMutex {
+    std::mutex inner;
+    std::atomic<std::thread::id> owner{};
+
+    void lock() {
+        inner.lock();
+        owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    }
+
+    bool try_lock() {
+        if (!inner.try_lock()) {
+            return false;
+        }
+        owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        return true;
+    }
+
+    void unlock() {
+        owner.store(std::thread::id{}, std::memory_order_relaxed);
+        inner.unlock();
+    }
+
+    [[nodiscard]] bool IsHeldByCurrentThread() const noexcept {
+        return owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    }
+};
+
+template <typename Mutex = std::mutex>
+struct BasicCache {
+    Mutex mutex;
     bool HasUncommittedFlushes() const { return true; }
     bool HasAsyncFlushWork() const { return true; }
     bool ShouldWaitAsyncFlushes() const { return true; }
@@ -40,6 +68,7 @@ struct Cache {
     void CommitAsyncFlushes() {}
     void PopAsyncFlushes() {}
 };
+using Cache = BasicCache<>;
 
 struct Fence : VideoCommon::FenceBase {
     Fence(bool stubbed, u64 tick_) : FenceBase{stubbed}, tick{tick_} {}
@@ -128,7 +157,7 @@ private:
     Submission& submission;
 };
 
-struct NotifyingTextureCache : Cache {
+struct NotifyingTextureCache : BasicCache<TrackingMutex> {
     struct Overwrite {
         DAddr addr{};
         size_t size{};
@@ -137,7 +166,7 @@ struct NotifyingTextureCache : Cache {
     };
 
     VideoCommon::PageFilter page_filter;
-    std::mutex* buffer_mutex{};
+    TrackingMutex* buffer_mutex{};
     std::atomic<u64> mod_tick{42};
     bool buffer_lock_held{};
     std::vector<Overwrite> overwrites;
@@ -147,18 +176,14 @@ struct NotifyingTextureCache : Cache {
     }
 
     void NoteBufferOverwrite(DAddr addr, size_t size, std::optional<u64> max_image_tick) {
-        if (buffer_mutex != nullptr) {
-            if (buffer_mutex->try_lock()) {
-                buffer_mutex->unlock();
-            } else {
-                buffer_lock_held = true;
-            }
+        if (buffer_mutex != nullptr && buffer_mutex->IsHeldByCurrentThread()) {
+            buffer_lock_held = true;
         }
         overwrites.push_back({addr, size, max_image_tick});
     }
 };
 
-struct ReportingBufferCache : Cache {
+struct ReportingBufferCache : BasicCache<TrackingMutex> {
     struct LandedBufferRange {
         DAddr addr{};
         size_t size{};
@@ -168,7 +193,7 @@ struct ReportingBufferCache : Cache {
 
     std::vector<LandedBufferRange> next_landed;
     std::atomic<u64>* bump_texture_tick{};
-    std::mutex* texture_mutex{};
+    TrackingMutex* texture_mutex{};
     bool texture_lock_held_during_pop{};
 
     template <typename Predicate>
@@ -179,12 +204,8 @@ struct ReportingBufferCache : Cache {
     }
 
     void PopAsyncFlushes(LandedBufferRanges* landed = nullptr) {
-        if (texture_mutex != nullptr) {
-            if (texture_mutex->try_lock()) {
-                texture_mutex->unlock();
-            } else {
-                texture_lock_held_during_pop = true;
-            }
+        if (texture_mutex != nullptr && texture_mutex->IsHeldByCurrentThread()) {
+            texture_lock_held_during_pop = true;
         }
         if (bump_texture_tick != nullptr) {
             bump_texture_tick->fetch_add(1, std::memory_order_relaxed);

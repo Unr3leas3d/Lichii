@@ -3623,6 +3623,7 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
         }
     });
     if (one_span) {
+        KeepPendingDownloadOverwrites(*dest, size, ModificationTick());
         NoteBufferReplaced(dest_addr, size);
     }
 }
@@ -3683,6 +3684,50 @@ void TextureCache<P>::SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase&
 }
 
 template <class P>
+void TextureCache<P>::KeepPendingDownloadOverwrites(DAddr cpu_addr, size_t size,
+                                                    std::optional<u64> max_download_tick) {
+    if (size == 0 || (committed_downloads.empty() && uncommitted_downloads.empty())) {
+        return;
+    }
+    const DAddr overwrite_end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
+    const auto protect_download = [&](PendingDownload& download, u64 download_tick) {
+        if (!download.is_swizzle || download.refused ||
+            (max_download_tick && download_tick > *max_download_tick)) {
+            return;
+        }
+        const ImageBase& image = download.GetImage(slot_images);
+        ForEachWrittenRange(image, [&](DAddr img_begin, DAddr img_end) {
+            if (img_end <= cpu_addr || overwrite_end <= img_begin) {
+                return;
+            }
+            const DAddr begin = (std::max)(cpu_addr, img_begin);
+            const DAddr end = (std::min)(overwrite_end, img_end);
+            if (std::ranges::any_of(download.buffer_keep, [&](const auto& range) {
+                    return range.first <= begin && end <= range.second;
+                })) {
+                return;
+            }
+            download.buffer_keep.emplace_back(begin, end);
+            WritebackRanges::MergeRanges(download.buffer_keep);
+        });
+    };
+    for (PendingDownload& download : uncommitted_downloads) {
+        if (download.retired_image) {
+            protect_download(download, download.retired_image->modification_tick);
+        }
+    }
+    for (auto& batch : committed_downloads) {
+        for (PendingDownload& download : batch) {
+            if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
+                protect_download(download, download.tick);
+            } else if (download.retired_image) {
+                protect_download(download, download.retired_image->modification_tick);
+            }
+        }
+    }
+}
+
+template <class P>
 void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size,
                                           std::optional<u64> max_image_tick) {
     if (size == 0) {
@@ -3691,6 +3736,7 @@ void TextureCache<P>::NoteBufferOverwrite(DAddr cpu_addr, size_t size,
     if (!async_overlap_downloads.empty()) {
         KeepGuestWrite(cpu_addr, size, max_image_tick);
     }
+    KeepPendingDownloadOverwrites(cpu_addr, size, max_image_tick);
     ClearStale(cpu_addr, size);
     const u64 overwrite_tick = max_image_tick.value_or(ModificationTick());
     ForEachImageInRegion(
@@ -4800,6 +4846,12 @@ void TextureCache<P>::CommitAsyncFlushes() {
                 download_info.async_buffer_id = last_async_buffer_id;
                 // Staged below: the flush writes these contents, however the image changes.
                 download_info.tick = image.modification_tick;
+                if (!image.gpu_buffer_overwritten_ranges.empty()) {
+                    for (const auto& range : image.gpu_buffer_overwritten_ranges) {
+                        download_info.buffer_keep.emplace_back(range.begin, range.end);
+                    }
+                    WritebackRanges::MergeRanges(download_info.buffer_keep);
+                }
             }
         }
 
@@ -4884,6 +4936,11 @@ void TextureCache<P>::PopAsyncFlushes() {
                 // committed can land before it pops, and the snapshot is older.
                 KeepRanges keep;
                 KeepNewerLanded(image, download_info.tick, keep);
+                if (!download_info.buffer_keep.empty()) {
+                    keep.insert(keep.end(), download_info.buffer_keep.begin(),
+                                download_info.buffer_keep.end());
+                    WritebackRanges::MergeRanges(keep);
+                }
                 if (WriteBackImage(image, copies, download_span, keep)) {
                     NoteFlushed(image, download_info.tick);
                     if (!download_info.retired_image &&
@@ -4953,7 +5010,12 @@ void TextureCache<P>::PopAsyncFlushes() {
             ImageBase& image = download_info.GetImage(slot_images);
             const auto copies = FullDownloadCopies(image.info);
             KeepRanges keep;
-            KeepNewerLanded(image, download_info.tick, keep);
+            KeepNewerLanded(image, image.modification_tick, keep);
+            if (!download_info.buffer_keep.empty()) {
+                keep.insert(keep.end(), download_info.buffer_keep.begin(),
+                            download_info.buffer_keep.end());
+                WritebackRanges::MergeRanges(keep);
+            }
             if (WriteBackImage(image, copies, download_span, keep)) {
                 NoteFlushed(image);
                 if (!download_info.retired_image &&

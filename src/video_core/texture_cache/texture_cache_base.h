@@ -1229,7 +1229,7 @@ private:
     /// Preserves [cpu_addr, cpu_addr + size) on already-staged (or retired) pending downloads whose
     /// contents are no newer than `max_download_tick`, independently of the live image's ranges.
     void KeepPendingDownloadOverwrites(DAddr cpu_addr, size_t size,
-                                       std::optional<u64> max_download_tick = std::nullopt);
+                                       std::optional<u64> max_download_tick);
     void CancelAsyncOverlapDownloadsGpu(size_t as_id, GPUVAddr gpu_addr, u64 size);
     u64 async_overlap_cancels{};
     u64 join_writebacks{};

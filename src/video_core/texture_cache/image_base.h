@@ -173,8 +173,7 @@ struct ImageBase {
     }
 
     /// Records guest byte range [begin, end) overwritten by GPU buffer writes or DMA copies at
-    /// texture tick `tick` while GpuModified stayed set. Returns true when the entire image range
-    /// is covered.
+    /// texture tick `tick`. Returns true when the entire image range is covered.
     bool NoteGpuBufferOverwrite(DAddr begin, DAddr end, u64 tick) {
         if (begin >= end || cpu_addr >= cpu_addr_end ||
             True(flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
@@ -342,9 +341,9 @@ struct ImageBase {
     /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
     std::vector<u64> cpu_replaced_layers;
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
-    /// Contiguous guest byte ranges [begin, end) overwritten by GPU buffer writes or DMA copies
-    /// while GpuModified remained set, tagged with the texture tick at the overwrite. Cleared by
-    /// MarkModification and retired per-range when a newer alias copies over them.
+    /// Contiguous guest byte ranges [begin, end) overwritten by GPU buffer writes or DMA copies,
+    /// tagged with the texture tick at the overwrite. Cleared by MarkModification and retired
+    /// per-range when a newer alias copies over them.
     boost::container::small_vector<WritebackRanges::TickedRange, 2> gpu_buffer_overwritten_ranges;
     /// Per-range content modification ticks when a partial alias sync or join updates only part of
     /// a contiguous image while raising `modification_tick`. Empty in the uniform case (whole

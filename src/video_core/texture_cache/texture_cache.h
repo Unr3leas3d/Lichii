@@ -3644,10 +3644,13 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                                         (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
+            if (one_span) {
+                NoteImageBufferOverwrite(image, *dest, size, ModificationTick());
+            }
         } else if (!one_span) {
             // The buffer lost what it had of the image: the next dispatch takes it from there again
             image.buffer_tick = 0;
-        } else if (True(image.flags & ImageFlagBits::GpuModified)) {
+        } else {
             NoteImageBufferOverwrite(image, *dest, size, ModificationTick());
         }
     });
@@ -3688,13 +3691,14 @@ void TextureCache<P>::ForgetBufferContents(DAddr device_addr, size_t size) {
 template <class P>
 void TextureCache<P>::NoteImageBufferOverwrite(ImageBase& image, DAddr cpu_addr, size_t size,
                                                u64 overwrite_tick) {
-    if (size == 0 || False(image.flags & ImageFlagBits::GpuModified) ||
+    if (size == 0 ||
         True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
         !HasGuestRange(image)) {
         return;
     }
     const DAddr end = size <= (~DAddr{0} - cpu_addr) ? cpu_addr + size : ~DAddr{0};
-    if (image.NoteGpuBufferOverwrite(cpu_addr, end, overwrite_tick)) {
+    if (image.NoteGpuBufferOverwrite(cpu_addr, end, overwrite_tick) &&
+        True(image.flags & ImageFlagBits::GpuModified)) {
         image.flags &= ~ImageFlagBits::GpuModified;
         ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
     }

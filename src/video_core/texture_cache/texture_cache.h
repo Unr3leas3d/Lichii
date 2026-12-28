@@ -3709,6 +3709,8 @@ void TextureCache<P>::SyncAliasBufferOverwrites(ImageBase& dst, const ImageBase&
                                                 u64 dst_base_tick) {
     if (True(src.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
         !HasGuestRange(src)) {
+        dst.SetContentTickRange(dst.cpu_addr, dst.cpu_addr_end, src.modification_tick,
+                                dst_base_tick);
         return;
     }
     src.ForEachContentTickRange([&](DAddr seg_begin, DAddr seg_end, u64 seg_tick) {
